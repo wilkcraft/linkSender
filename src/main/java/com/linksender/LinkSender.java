@@ -2,10 +2,11 @@ package com.linksender;
 
 import org.bukkit.Bukkit;
 import org.bukkit.command.*;
-import org.bukkit.entity.Player;
-import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -13,9 +14,13 @@ import net.kyori.adventure.text.format.NamedTextColor;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.*;
 
 public class LinkSender extends JavaPlugin {
+
+  private static final Set<String> RESERVED = Set.of("create", "delete", "list", "reload");
 
   private final HashMap<String, String> links = new HashMap<>();
 
@@ -39,10 +44,8 @@ public class LinkSender extends JavaPlugin {
 
   @Override
   public void onDisable() {
-    saveLinks();
   }
 
-  // Create file
   private void createLinksFile() {
 
     linksFile = new File(getDataFolder(), "links.yml");
@@ -55,45 +58,82 @@ public class LinkSender extends JavaPlugin {
     linksConfig = YamlConfiguration.loadConfiguration(linksFile);
   }
 
-  // Load links
   private void loadLinks() {
 
     links.clear();
 
-    if (linksConfig.getConfigurationSection("links") == null)
+    ConfigurationSection section = linksConfig.getConfigurationSection("links");
+    if (section == null)
       return;
 
-    for (String key : linksConfig.getConfigurationSection("links").getKeys(false)) {
+    for (String key : section.getKeys(false)) {
 
-      String url = linksConfig.getString("links." + key);
+      String url = section.getString(key);
+
+      if (url == null || !isValidUrl(url)) {
+        getLogger().warning("Ignoring link '" + key + "': invalid URL (must start with http:// or https://).");
+        continue;
+      }
+
       links.put(key.toLowerCase(), url);
     }
   }
 
-  // Save links
-  private void saveLinks() {
-
-    linksConfig.set("links", null);
-
-    for (String key : links.keySet()) {
-      linksConfig.set("links." + key, links.get(key));
-    }
+  private boolean saveLinks() {
 
     try {
       linksConfig.save(linksFile);
+      return true;
     } catch (IOException e) {
-      e.printStackTrace();
+      getLogger().severe("Could not save links.yml: " + e.getMessage());
+      return false;
     }
   }
 
-  // Reload
   private void reloadLinks() {
 
     linksConfig = YamlConfiguration.loadConfiguration(linksFile);
     loadLinks();
   }
 
-  // Styled message
+  private void setLink(String name, String url) {
+    removeKey(name);
+    linksConfig.set("links." + name, url);
+  }
+
+  private boolean removeKey(String name) {
+
+    ConfigurationSection section = linksConfig.getConfigurationSection("links");
+    if (section == null)
+      return false;
+
+    boolean found = false;
+
+    for (String key : new ArrayList<>(section.getKeys(false))) {
+      if (key.equalsIgnoreCase(name)) {
+        linksConfig.set("links." + key, null);
+        found = true;
+      }
+    }
+
+    return found;
+  }
+
+  private boolean isValidUrl(String url) {
+
+    try {
+      URI uri = new URI(url);
+      String scheme = uri.getScheme();
+
+      return scheme != null
+          && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+          && uri.getHost() != null;
+
+    } catch (URISyntaxException e) {
+      return false;
+    }
+  }
+
   private Component createLinkMessage(String name, String url) {
 
     return Component.text("🔗 ")
@@ -102,103 +142,131 @@ public class LinkSender extends JavaPlugin {
         .clickEvent(ClickEvent.openUrl(url));
   }
 
+  private boolean noPerm(CommandSender sender, String permission) {
+
+    if (sender.hasPermission(permission))
+      return false;
+
+    sender.sendMessage("§cYou don't have permission.");
+    return true;
+  }
+
   @Override
   public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
 
-    if (!(sender instanceof Player player)) {
-      sender.sendMessage("Only players can use this.");
-      return true;
-    }
-
     if (args.length == 0) {
-      player.sendMessage("§7Usage:");
-      player.sendMessage("§e/link create <name> <url>");
-      player.sendMessage("§e/link delete <name>");
-      player.sendMessage("§e/link list");
-      player.sendMessage("§e/link reload");
+      sender.sendMessage("§7Usage:");
+      sender.sendMessage("§e/link create <name> <url>");
+      sender.sendMessage("§e/link delete <name>");
+      sender.sendMessage("§e/link list");
+      sender.sendMessage("§e/link reload");
+      sender.sendMessage("§e/link <name> [player]");
       return true;
     }
 
     switch (args[0].toLowerCase()) {
 
-      case "create":
+      case "create": {
 
-        if (!player.hasPermission("link.create")) {
-          player.sendMessage("§cYou don't have permission.");
+        if (noPerm(sender, "link.create"))
           return true;
-        }
 
-        if (args.length < 3) {
-          player.sendMessage("§eUsage: /link create <name> <url>");
+        if (args.length != 3) {
+          sender.sendMessage("§eUsage: /link create <name> <url>");
+          if (args.length > 3)
+            sender.sendMessage("§cThe URL cannot contain spaces.");
           return true;
         }
 
         String name = args[1].toLowerCase();
         String url = args[2];
 
-        links.put(name, url);
-        saveLinks();
-
-        player.sendMessage("§aLink '" + name + "' created.");
-        return true;
-
-      case "delete":
-
-        if (!player.hasPermission("link.delete")) {
-          player.sendMessage("§cYou don't have permission.");
+        if (!name.matches("[a-z0-9_-]+")) {
+          sender.sendMessage("§cName can only contain letters, numbers, '_' and '-'.");
           return true;
         }
 
-        if (args.length < 2) {
-          player.sendMessage("§eUsage: /link delete <name>");
+        if (RESERVED.contains(name)) {
+          sender.sendMessage("§cThat name is reserved.");
           return true;
         }
 
-        String delete = args[1].toLowerCase();
-
-        if (!links.containsKey(delete)) {
-          player.sendMessage("§cThat link does not exist.");
-          return true;
-        }
-
-        links.remove(delete);
-        saveLinks();
-
-        player.sendMessage("§aLink deleted.");
-        return true;
-
-      case "list":
-
-        if (!player.hasPermission("link.list")) {
-          player.sendMessage("§cYou don't have permission.");
-          return true;
-        }
-
-        player.sendMessage("§7Available links:");
-
-        for (String key : links.keySet()) {
-          player.sendMessage("§e- " + key);
-        }
-
-        return true;
-
-      case "reload":
-
-        if (!player.hasPermission("link.reload")) {
-          player.sendMessage("§cYou don't have permission.");
+        if (!isValidUrl(url)) {
+          sender.sendMessage("§cInvalid URL. It must start with http:// or https://");
           return true;
         }
 
         reloadLinks();
+        setLink(name, url);
 
-        player.sendMessage("§aLinks reloaded.");
+        if (!saveLinks()) {
+          sender.sendMessage("§cCould not save links.yml (see console).");
+          return true;
+        }
+
+        loadLinks();
+        sender.sendMessage("§aLink '" + name + "' created.");
         return true;
+      }
+
+      case "delete": {
+
+        if (noPerm(sender, "link.delete"))
+          return true;
+
+        if (args.length < 2) {
+          sender.sendMessage("§eUsage: /link delete <name>");
+          return true;
+        }
+
+        String name = args[1].toLowerCase();
+
+        reloadLinks();
+
+        if (!removeKey(name)) {
+          sender.sendMessage("§cThat link does not exist.");
+          return true;
+        }
+
+        if (!saveLinks()) {
+          sender.sendMessage("§cCould not save links.yml (see console).");
+          return true;
+        }
+
+        loadLinks();
+        sender.sendMessage("§aLink deleted.");
+        return true;
+      }
+
+      case "list": {
+
+        if (noPerm(sender, "link.list"))
+          return true;
+
+        sender.sendMessage("§7Available links:");
+
+        for (String key : links.keySet()) {
+          sender.sendMessage("§e- " + key);
+        }
+
+        return true;
+      }
+
+      case "reload": {
+
+        if (noPerm(sender, "link.reload"))
+          return true;
+
+        reloadLinks();
+        sender.sendMessage("§aLinks reloaded.");
+        return true;
+      }
     }
 
     String name = args[0].toLowerCase();
 
     if (!links.containsKey(name)) {
-      player.sendMessage("§cThat link does not exist.");
+      sender.sendMessage("§cThat link does not exist.");
       return true;
     }
 
@@ -207,37 +275,43 @@ public class LinkSender extends JavaPlugin {
 
     if (args.length == 1) {
 
-      if (!player.hasPermission("link.me")) {
-        player.sendMessage("§cYou don't have permission.");
+      if (!(sender instanceof Player)) {
+        sender.sendMessage("§cFrom the console you must specify a player: /link <name> <player>");
         return true;
       }
 
-      player.sendMessage(message);
+      if (!sender.hasPermission("link.me")) {
+        sender.sendMessage("§cYou don't have permission.");
+        return true;
+      }
+
+      sender.sendMessage(message);
       return true;
     }
 
     if (args.length == 2) {
 
-      if (!player.hasPermission("link.send")) {
-        player.sendMessage("§cOnly OPs can send links.");
+      if (!sender.hasPermission("link.send")) {
+        sender.sendMessage("§cOnly OPs can send links.");
         return true;
       }
 
       Player target = Bukkit.getPlayer(args[1]);
 
       if (target == null) {
-        player.sendMessage("§cPlayer not found.");
+        sender.sendMessage("§cPlayer not found.");
         return true;
       }
 
       target.sendMessage(message);
-      player.sendMessage("§aLink sent to " + target.getName());
+      sender.sendMessage("§aLink sent to " + target.getName());
+      return true;
     }
 
+    sender.sendMessage("§eUsage: /link " + name + " [player]");
     return true;
   }
 
-  // TAB COMPLETION
   @Override
   public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
 
@@ -262,22 +336,20 @@ public class LinkSender extends JavaPlugin {
 
     if (args.length == 2) {
 
-      if (args[0].equalsIgnoreCase("create"))
-        completions.add("<name>");
+      String first = args[0].toLowerCase();
 
-      if (args[0].equalsIgnoreCase("delete"))
+      if (first.equals("delete") && sender.hasPermission("link.delete"))
         completions.addAll(links.keySet());
 
-      if (links.containsKey(args[0])) {
+      if (links.containsKey(first) && sender.hasPermission("link.send")) {
         for (Player p : Bukkit.getOnlinePlayers()) {
           completions.add(p.getName());
         }
       }
     }
 
-    if (args.length == 3 && args[0].equalsIgnoreCase("create")) {
-      completions.add("<url>");
-    }
+    String typed = args[args.length - 1].toLowerCase();
+    completions.removeIf(s -> !s.toLowerCase().startsWith(typed));
 
     return completions;
   }
